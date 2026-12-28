@@ -566,12 +566,12 @@ class Panelizer():
             "--exposeedge", action="store_true", help="Expose PCB bottom edge - e.g. for M.2 cards"
         )
         parser.add_argument(
-            "--renamenet", default="B{n}_{orig}",
-            help="How to rename the nets of each board. {n} is the board number, {orig} is the original name. Default B{n}_{orig}"
+            "--renamenet", default="PCB{n}_{orig}",
+            help="How to rename the nets of each board. {n} is the board number, {orig} is the original name. Default PCB{n}_{orig}"
         )
         parser.add_argument(
-            "--renameref", default="{orig}_B{n}",
-            help="How to rename the components of each board. Default {orig}_B{n}. Use {orig} to keep the original names"
+            "--renameref", default="{orig}_PCB{n}",
+            help="How to rename the components of each board. Default {orig}_PCB{n}. Use {orig} to keep the original names"
         )
         parser.add_argument(
             "--verbose", action='store_true', help="Verbose logging")

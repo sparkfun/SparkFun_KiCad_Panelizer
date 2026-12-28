@@ -17,8 +17,8 @@ From v1.5.0, the panel is a true one-piece panel:
 
 Each copy of the board has its own unique net names and part references. The boards are numbered from 1, left to right and then bottom to top:
 
-* Nets are given a prefix: `GND` becomes `B1_GND`, `B2_GND`, etc. (It is a prefix, not a suffix, because KiCad looks at the end of the name to identify differential pairs.) The net classes are updated to match.
-* References are given a suffix: `R1` becomes `R1_B1`, `R1_B2`, etc. These are what you will see in the panel BOM and position files. The silkscreen does not change: it still shows `R1`.
+* Nets are given a prefix: `GND` becomes `PCB1_GND`, `PCB2_GND`, etc. (It is a prefix, not a suffix, because KiCad looks at the end of the name to identify differential pairs.) The net classes are updated to match.
+* References are given a suffix: `R1` becomes `R1_PCB1`, `R1_PCB2`, etc. These are what you will see in the panel BOM and position files. The silkscreen does not change: it still shows `R1`.
 * If you would prefer to keep the original names, run the panelizer in the Command Prompt and use `--renameref {orig}` and / or `--renamenet {orig}`.
 
 The panelizer also adds a rule area along each v-score. These keep zone fills away from the v-score if you refill the zones on the panel. They have no effect on the Gerber files.
