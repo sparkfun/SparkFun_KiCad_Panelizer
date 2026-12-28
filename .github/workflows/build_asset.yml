@@ -2,6 +2,7 @@ name: Build Asset
 on: 
   workflow_dispatch:
     branches: 
+  pull_request:
 
 jobs:
   build:
@@ -25,6 +26,14 @@ jobs:
           cd build
           echo "ZIP_NAME=$(ls SparkFunKiCadPanelizer*.zip)" >> $GITHUB_ENV
           echo "PCM_NAME=$(ls SparkFunKiCadPanelizer*.zip | rev | cut -c 5- | rev)" >> $GITHUB_ENV
+
+      # build.py creates dialog_text_base.py from text_dialog.fbp. Check that the committed copy matches
+      - name: Check dialog_text_base.py is up to date
+        run: |
+          if ! git diff --exit-code -- SparkFunKiCadPanelizer/dialog/dialog_text_base.py; then
+            echo "::error::dialog_text_base.py is out of date. Run pcm/build.py and commit the result"
+            exit 1
+          fi
 
       - name: Upload pcm build to action - avoid double-zip
         uses: actions/upload-artifact@v7

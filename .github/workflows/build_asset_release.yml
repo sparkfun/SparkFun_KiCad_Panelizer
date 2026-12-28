@@ -26,6 +26,13 @@ jobs:
           echo "ZIP_NAME=$(ls SparkFunKiCadPanelizer*.zip)" >> $GITHUB_ENV
           echo "PCM_NAME=$(ls SparkFunKiCadPanelizer*.zip | rev | cut -c 5- | rev)" >> $GITHUB_ENV
 
+      # The zip file is always correct. This is only a warning, so the release still gets its zip file
+      - name: Check dialog_text_base.py is up to date
+        run: |
+          if ! git diff --exit-code -- SparkFunKiCadPanelizer/dialog/dialog_text_base.py; then
+            echo "::warning::The committed dialog_text_base.py is out of date. Run pcm/build.py and commit the result"
+          fi
+
       - name: Publish release
         uses: softprops/action-gh-release@v3
         with:

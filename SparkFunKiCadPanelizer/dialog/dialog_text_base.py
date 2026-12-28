@@ -22,7 +22,7 @@ _ = gettext.gettext
 class DialogPanelBase ( DialogShim ):
 
     def __init__( self, parent ):
-        DialogShim.__init__ ( self, parent, id = wx.ID_ANY, title = _(u"SparkFun KiCad Panelizer"), pos = wx.DefaultPosition, size = wx.Size( -1,-1 ), style = wx.DEFAULT_DIALOG_STYLE|wx.RESIZE_BORDER|wx.STAY_ON_TOP|wx.BORDER_DEFAULT )
+        DialogShim.__init__ ( self, parent, id = wx.ID_ANY, title = _(u"SparkFun KiCad Panelizer"), pos = wx.DefaultPosition, size = wx.Size( -1,-1 ), style = wx.DEFAULT_DIALOG_STYLE|wx.RESIZE_BORDER|wx.BORDER_DEFAULT )
 
         self.SetSizeHints( wx.Size( -1,-1 ), wx.DefaultSize )
 
@@ -53,8 +53,6 @@ class DialogPanel ( wx.Panel ):
         bSizer7 = wx.BoxSizer( wx.VERTICAL )
 
         self.notebook = wx.Notebook( self, wx.ID_ANY, wx.DefaultPosition, wx.DefaultSize, wx.NB_TOP|wx.BORDER_DEFAULT )
-        self.notebook.SetMinSize( wx.Size( 350,450 ) )
-
 
         bSizer7.Add( self.notebook, 1, wx.EXPAND |wx.ALL, 5 )
 
@@ -159,55 +157,40 @@ class GeneralPanelBase ( wx.Panel ):
 
         sbSizer3 = wx.StaticBoxSizer( wx.StaticBox( self, wx.ID_ANY, _(u"Gaps:") ), wx.VERTICAL )
 
-        fgSizerVerticalGaps = wx.FlexGridSizer( 0, 3, 0, 0 )
-        fgSizerVerticalGaps.SetFlexibleDirection( wx.BOTH )
-        fgSizerVerticalGaps.SetNonFlexibleGrowMode( wx.FLEX_GROWMODE_SPECIFIED )
+        fgSizerGaps = wx.FlexGridSizer( 0, 3, 0, 0 )
+        fgSizerGaps.SetFlexibleDirection( wx.BOTH )
+        fgSizerGaps.SetNonFlexibleGrowMode( wx.FLEX_GROWMODE_SPECIFIED )
 
         self.m_gapsVerticalLabel = wx.StaticText( sbSizer3.GetStaticBox(), wx.ID_ANY, _(u"Vertical Gap (X):"), wx.DefaultPosition, wx.DefaultSize, wx.ALIGN_LEFT )
         self.m_gapsVerticalLabel.Wrap( -1 )
 
-        self.m_gapsVerticalLabel.SetMinSize( wx.Size( 120,-1 ) )
-
-        fgSizerVerticalGaps.Add( self.m_gapsVerticalLabel, 1, wx.ALIGN_CENTER_VERTICAL, 5 )
+        fgSizerGaps.Add( self.m_gapsVerticalLabel, 1, wx.ALIGN_CENTER_VERTICAL, 5 )
 
         self.m_gapsVerticalCtrl = wx.TextCtrl( sbSizer3.GetStaticBox(), wx.ID_ANY, wx.EmptyString, wx.DefaultPosition, wx.DefaultSize, wx.TE_PROCESS_ENTER )
         self.m_gapsVerticalCtrl.SetMaxLength( 0 )
         self.m_gapsVerticalCtrl.SetMinSize( wx.Size( 64,-1 ) )
 
-        fgSizerVerticalGaps.Add( self.m_gapsVerticalCtrl, 1, wx.ALIGN_CENTER_VERTICAL, 5 )
+        fgSizerGaps.Add( self.m_gapsVerticalCtrl, 1, wx.ALIGN_CENTER_VERTICAL, 5 )
 
-        self.m_buttonGapsVerticalHelp = wx.Button( sbSizer3.GetStaticBox(), wx.ID_ANY, _(u"MyButton"), wx.DefaultPosition, wx.DefaultSize, 0 )
-        self.m_buttonGapsVerticalHelp.SetMinSize( wx.Size( 15,15 ) )
-
-        fgSizerVerticalGaps.Add( self.m_buttonGapsVerticalHelp, 0, wx.ALL, 5 )
-
-
-        sbSizer3.Add( fgSizerVerticalGaps, 1, wx.EXPAND, 5 )
-
-        fgSizerHorizontalGaps = wx.FlexGridSizer( 0, 3, 0, 0 )
-        fgSizerHorizontalGaps.SetFlexibleDirection( wx.BOTH )
-        fgSizerHorizontalGaps.SetNonFlexibleGrowMode( wx.FLEX_GROWMODE_SPECIFIED )
+        self.m_buttonGapsVerticalHelp = wx.BitmapButton( sbSizer3.GetStaticBox(), wx.ID_ANY, wx.NullBitmap, wx.DefaultPosition, wx.DefaultSize, wx.BU_AUTODRAW|wx.BORDER_NONE )
+        fgSizerGaps.Add( self.m_buttonGapsVerticalHelp, 0, wx.ALL, 5 )
 
         self.m_gapsHorizontalLabel = wx.StaticText( sbSizer3.GetStaticBox(), wx.ID_ANY, _(u"Horizontal Gap (Y):"), wx.DefaultPosition, wx.DefaultSize, wx.ALIGN_LEFT )
         self.m_gapsHorizontalLabel.Wrap( -1 )
 
-        self.m_gapsHorizontalLabel.SetMinSize( wx.Size( 120,-1 ) )
-
-        fgSizerHorizontalGaps.Add( self.m_gapsHorizontalLabel, 1, wx.ALIGN_CENTER_VERTICAL, 5 )
+        fgSizerGaps.Add( self.m_gapsHorizontalLabel, 1, wx.ALIGN_CENTER_VERTICAL, 5 )
 
         self.m_gapsHorizontalCtrl = wx.TextCtrl( sbSizer3.GetStaticBox(), wx.ID_ANY, wx.EmptyString, wx.DefaultPosition, wx.DefaultSize, wx.TE_PROCESS_ENTER )
         self.m_gapsHorizontalCtrl.SetMaxLength( 0 )
         self.m_gapsHorizontalCtrl.SetMinSize( wx.Size( 64,-1 ) )
 
-        fgSizerHorizontalGaps.Add( self.m_gapsHorizontalCtrl, 1, wx.ALIGN_CENTER_VERTICAL, 5 )
+        fgSizerGaps.Add( self.m_gapsHorizontalCtrl, 1, wx.ALIGN_CENTER_VERTICAL, 5 )
 
-        self.m_buttonGapsHorizontalHelp = wx.Button( sbSizer3.GetStaticBox(), wx.ID_ANY, _(u"MyButton"), wx.DefaultPosition, wx.DefaultSize, 0 )
-        self.m_buttonGapsHorizontalHelp.SetMinSize( wx.Size( 15,15 ) )
-
-        fgSizerHorizontalGaps.Add( self.m_buttonGapsHorizontalHelp, 0, wx.ALL, 5 )
+        self.m_buttonGapsHorizontalHelp = wx.BitmapButton( sbSizer3.GetStaticBox(), wx.ID_ANY, wx.NullBitmap, wx.DefaultPosition, wx.DefaultSize, wx.BU_AUTODRAW|wx.BORDER_NONE )
+        fgSizerGaps.Add( self.m_buttonGapsHorizontalHelp, 0, wx.ALL, 5 )
 
 
-        sbSizer3.Add( fgSizerHorizontalGaps, 1, wx.EXPAND, 5 )
+        sbSizer3.Add( fgSizerGaps, 1, wx.EXPAND, 5 )
 
         self.m_removeRightVerticalCheck = wx.CheckBox( sbSizer3.GetStaticBox(), wx.ID_ANY, _(u"Remove right-most vertical gap and use v-score instead"), wx.DefaultPosition, wx.DefaultSize, 0 )
         sbSizer3.Add( self.m_removeRightVerticalCheck, 0, wx.ALL, 5 )
@@ -227,9 +210,7 @@ class GeneralPanelBase ( wx.Panel ):
         self.m_productionFiducialsCheck = wx.CheckBox( sbSizer4.GetStaticBox(), wx.ID_ANY, _(u"Move Panel Fiducials to Left+Right Edges"), wx.DefaultPosition, wx.DefaultSize, 0 )
         fgSizer3.Add( self.m_productionFiducialsCheck, 0, wx.ALL, 5 )
 
-        self.m_buttonFiducialsHelp = wx.Button( sbSizer4.GetStaticBox(), wx.ID_ANY, _(u"MyButton"), wx.DefaultPosition, wx.DefaultSize, 0 )
-        self.m_buttonFiducialsHelp.SetMinSize( wx.Size( 15,15 ) )
-
+        self.m_buttonFiducialsHelp = wx.BitmapButton( sbSizer4.GetStaticBox(), wx.ID_ANY, wx.NullBitmap, wx.DefaultPosition, wx.DefaultSize, wx.BU_AUTODRAW|wx.BORDER_NONE )
         fgSizer3.Add( self.m_buttonFiducialsHelp, 0, wx.ALL, 5 )
 
 
@@ -242,9 +223,7 @@ class GeneralPanelBase ( wx.Panel ):
         self.m_productionExposeCheck = wx.CheckBox( sbSizer4.GetStaticBox(), wx.ID_ANY, _(u"Expose Bottom/Card Edge"), wx.DefaultPosition, wx.DefaultSize, 0 )
         fgSizer5.Add( self.m_productionExposeCheck, 0, wx.ALL, 5 )
 
-        self.m_buttonEdgeHelp = wx.Button( sbSizer4.GetStaticBox(), wx.ID_ANY, _(u"MyButton"), wx.DefaultPosition, wx.DefaultSize, 0 )
-        self.m_buttonEdgeHelp.SetMinSize( wx.Size( 15,15 ) )
-
+        self.m_buttonEdgeHelp = wx.BitmapButton( sbSizer4.GetStaticBox(), wx.ID_ANY, wx.NullBitmap, wx.DefaultPosition, wx.DefaultSize, wx.BU_AUTODRAW|wx.BORDER_NONE )
         fgSizer5.Add( self.m_buttonEdgeHelp, 0, wx.ALL, 5 )
 
 
@@ -295,10 +274,6 @@ class VScorePanelBase ( wx.Panel ):
 
         sbSizer5 = wx.StaticBoxSizer( wx.StaticBox( self, wx.ID_ANY, _(u"V-Score Layer:") ), wx.VERTICAL )
 
-        LayersGridSizer = wx.FlexGridSizer( 0, 2, 0, 0 )
-        LayersGridSizer.SetFlexibleDirection( wx.BOTH )
-        LayersGridSizer.SetNonFlexibleGrowMode( wx.FLEX_GROWMODE_SPECIFIED )
-
         self.LayersGrid = wx.grid.Grid( sbSizer5.GetStaticBox(), wx.ID_ANY, wx.DefaultPosition, wx.DefaultSize, 0 )
 
         # Grid
@@ -327,10 +302,9 @@ class VScorePanelBase ( wx.Panel ):
 
         # Cell Defaults
         self.LayersGrid.SetDefaultCellAlignment( wx.ALIGN_LEFT, wx.ALIGN_TOP )
-        LayersGridSizer.Add( self.LayersGrid, 0, wx.ALL|wx.EXPAND, 5 )
+        self.LayersGrid.SetMinSize( wx.Size( -1,200 ) )
 
-
-        sbSizer5.Add( LayersGridSizer, 1, wx.EXPAND, 5 )
+        sbSizer5.Add( self.LayersGrid, 1, wx.ALL|wx.EXPAND, 5 )
 
 
         bSizer11.Add( sbSizer5, 1, wx.EXPAND, 5 )
