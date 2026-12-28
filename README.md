@@ -6,13 +6,26 @@ This plugin converts a single PCB into a panel of multiple PCBs, separated by v-
 
 We've tried to keep this panelizer simple and easy-to-use, while also including all of the features of the original [SparkFun Panelizer for Eagle](https://github.com/sparkfun/SparkFun_Eagle_Settings/blob/main/ulp/SparkFun-Panelizer.ulp). If you need a more comprehensive panelizer which supports tabs, rounded corners, mouse-bites and a whole bunch of other features, please check out [Jan Mrázek (@yaqwsx)](https://github.com/yaqwsx)'s [KiKit](https://github.com/yaqwsx/KiKit).
 
-## Limitations
+## How the Boards are Joined
 
-This is a simple panelizer. Simple to install, simple to use. Simple to write and maintain too. As such, it has limitations...:
+From v1.5.0, the panel is a true one-piece panel:
 
-* Each copy of the board uses the same net names; if you run the DRC on the panel, it will find multiple unconnected net errors between the copies.
-* The part references are duplicated too; you will see multiple R1's, U1's, etc. in the BOM. (Some users actually prefer that!) ([KiKit](https://github.com/yaqwsx/KiKit) avoids this by creating unique copies with unique net names and part IDs.)
-* The edge cuts of the original board are copied across into the panel. The v-score grooves define and 'fill' the gap between boards. We've never had a problem having panels manufactured even though, strictly, the individual boards are 'floating' within the panel. (That's how the [SparkFun Panelizer for Eagle](https://github.com/sparkfun/SparkFun_Eagle_Settings/blob/main/ulp/SparkFun-Panelizer.ulp) does it too.)
+* Where a v-score runs between two boards, or between a board and a rail, the panelizer removes the straight edge cuts on both sides of the v-score and joins the ends with short edge cuts which cross the v-score at right angles. The boards no longer 'float' within the panel.
+* Anything which isn't a straight edge on both sides of the v-score is left alone. Rounded corners, chamfers and notches are still routed: the edge cuts form a small cut-out which spans the v-score.
+* If you specify horizontal or vertical gaps, each gap has its own continuous edge cut.
+* A board needs a straight edge along the v-score to be joined. If your panel ends up in separate pieces - because the boards are circular, for example - you will see a warning in `panelizer.log`.
+
+Each copy of the board has its own unique net names and part references. The boards are numbered from 1, left to right and then bottom to top:
+
+* Nets are given a prefix: `GND` becomes `B1_GND`, `B2_GND`, etc. (It is a prefix, not a suffix, because KiCad looks at the end of the name to identify differential pairs.) The net classes are updated to match.
+* References are given a suffix: `R1` becomes `R1_B1`, `R1_B2`, etc. These are what you will see in the panel BOM and position files. The silkscreen does not change: it still shows `R1`.
+* If you would prefer to keep the original names, run the panelizer in the Command Prompt and use `--renameref {orig}` and / or `--renamenet {orig}`.
+
+The panelizer also adds a rule area along each v-score. These keep zone fills away from the v-score if you refill the zones on the panel. They have no effect on the Gerber files.
+
+If a zone extends beyond the edge of the board, it is cropped to the size of the board.
+
+If the panel has rails, small silkscreen triangles are added to the four corners. JLCPCB appear to calculate the panel size from the extremes of the copper and silkscreen, not the edge cuts. The triangles ensure the size is correct.
 
 ## Installation and Usage
 

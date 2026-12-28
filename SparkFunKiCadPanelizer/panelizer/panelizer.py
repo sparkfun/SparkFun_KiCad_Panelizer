@@ -11,6 +11,8 @@
         https://github.com/sej7278/kicad-panelizer
 """
 
+import json
+import math
 import os
 import sys
 from argparse import ArgumentParser
@@ -40,6 +42,452 @@ def get_version(rel_path: str) -> str:
         raise RuntimeError("Unable to find _version.py.")
 
 _APP_VERSION = get_version("_version.py")
+
+# Two edges (or an edge and a v-score) closer than this are treated as touching
+TOUCH_TOLERANCE = 10000 # nm (0.01mm)
+
+def duplicate_item(item):
+    """Duplicate a board item, without adding the copy to the parent group.
+
+    KiCad 10.0.5 added a mandatory addToParentGroup argument to ZONE.Duplicate and FOOTPRINT.Duplicate.
+    Based on KiKit v1.8.1 - thank you @yaqwsx
+    """
+    try:
+        newItem = item.Duplicate()
+    except TypeError:
+        newItem = item.Duplicate(False)
+    return pcbnew.Cast_to_BOARD_ITEM(newItem).Cast()
+
+def merge_intervals(intervals):
+    """Sort and merge a list of [low, high], joining any which touch"""
+    merged = []
+    for low, high in sorted(intervals):
+        if merged and low <= merged[-1][1] + TOUCH_TOLERANCE:
+            merged[-1][1] = max(merged[-1][1], high)
+        else:
+            merged.append([low, high])
+    return merged
+
+def intersect_intervals(a, b):
+    """Return the parts which are common to two lists of merged intervals"""
+    common = []
+    for lowA, highA in a:
+        for lowB, highB in b:
+            low, high = max(lowA, lowB), min(highA, highB)
+            if high - low > TOUCH_TOLERANCE:
+                common.append([low, high])
+    return sorted(common)
+
+def subtract_intervals(low, high, holes):
+    """Return what remains of low-high after removing the (merged) holes"""
+    remaining = []
+    for holeLow, holeHigh in holes:
+        if holeHigh <= low or holeLow >= high:
+            continue
+        if holeLow - low > TOUCH_TOLERANCE:
+            remaining.append([low, holeLow])
+        low = max(low, holeHigh)
+    if high - low > TOUCH_TOLERANCE:
+        remaining.append([low, high])
+    return remaining
+
+class Strip():
+    """The strip of panel, between two boards or a board and a rail, which contains a v-score.
+
+    'across' is the direction across the strip (X for a vertical v-score, Y for horizontal).
+    'along' is the direction of the v-score itself.
+    The strip starts out empty. It becomes solid wherever there is a straight edge on both sides.
+    """
+    def __init__(self, vertical, low, high):
+        self.vertical = vertical
+        self.sides = (low, high)
+        self.edges = ([], []) # The straight edges touching each side: [along, across, along, across], low along first
+        self.solid = [] # Where the strip is solid
+        self.uncut = [] # Where the edge cuts need to be removed: solid, plus any solid crossings
+        self.joined = [] # The ends of 'solid' which are joined to a solid crossing
+
+    def center(self):
+        return (self.sides[0] + self.sides[1]) / 2
+
+    def toStrip(self, point):
+        """Convert (x, y) to (along, across)"""
+        return (point[1], point[0]) if self.vertical else (point[0], point[1])
+
+    toBoard = toStrip # The conversion is symmetrical
+
+    def touchedSide(self, start, end):
+        """Return 0 or 1 if the line touches the low or high side of the strip. None if it does not"""
+        a, b = self.toStrip(start), self.toStrip(end)
+        if abs(a[0] - b[0]) > TOUCH_TOLERANCE:
+            for side in (0, 1):
+                if abs(a[1] - self.sides[side]) <= TOUCH_TOLERANCE and abs(b[1] - self.sides[side]) <= TOUCH_TOLERANCE:
+                    return side
+        return None
+
+    def addEdge(self, start, end):
+        side = self.touchedSide(start, end)
+        if side is not None:
+            self.edges[side].append(sorted([self.toStrip(start), self.toStrip(end)]))
+
+    def contact(self, side):
+        return merge_intervals([[a[0], b[0]] for a, b in self.edges[side]])
+
+    def findSolid(self):
+        self.solid = intersect_intervals(self.contact(0), self.contact(1))
+
+    @staticmethod
+    def pointOnEdge(start, end, along):
+        """Return the point at 'along'. Snap to the ends of the edge, so that the cuts always join up"""
+        for point in (start, end):
+            if abs(point[0] - along) <= TOUCH_TOLERANCE:
+                return point
+        across = start[1] + (end[1] - start[1]) * (along - start[0]) / (end[0] - start[0])
+        return (int(along), int(round(across)))
+
+    def bridges(self):
+        """Return the short cuts which cross the strip (and the v-score) at each end of each solid part"""
+        cuts = []
+        for interval in self.solid:
+            for along in interval:
+                if along in self.joined:
+                    continue
+                cut = []
+                for side in (0, 1):
+                    # Find the edge which reaches (or is closest to) this end
+                    edge = min(self.edges[side], key=lambda e: max(e[0][0] - along, along - e[1][0], 0))
+                    cut.append(self.toBoard(self.pointOnEdge(edge[0], edge[1], along)))
+                cuts.append(cut)
+        return cuts
+
+def join_crossings(strips):
+    """Make the small squares where the strips cross solid - if they are surrounded by solid panel.
+
+    Without this, every four-way junction of square-cornered boards would contain a tiny square hole.
+    If the boards have rounded or chamfered corners, the crossing is left open. It becomes part of the
+    hole formed by the corners of the boards.
+    """
+    def covers(contact, sides):
+        return any(low <= sides[0] + TOUCH_TOLERANCE and high >= sides[1] - TOUCH_TOLERANCE for low, high in contact)
+
+    def ends(strip, which, position):
+        return [interval[which] for interval in strip.solid if abs(interval[which] - position) <= TOUCH_TOLERANCE]
+
+    for strip in strips:
+        strip.uncut = [list(interval) for interval in strip.solid]
+    for v in [strip for strip in strips if strip.vertical]:
+        for h in [strip for strip in strips if not strip.vertical]:
+            above, below = ends(v, 1, h.sides[0]), ends(v, 0, h.sides[1])
+            left, right = ends(h, 1, v.sides[0]), ends(h, 0, v.sides[1])
+            if ((above or covers(h.contact(0), v.sides)) and (below or covers(h.contact(1), v.sides)) and
+                (left or covers(v.contact(0), h.sides)) and (right or covers(v.contact(1), h.sides))):
+                v.joined += above + below
+                h.joined += left + right
+                v.uncut.append(list(h.sides))
+                h.uncut.append(list(v.sides))
+    for strip in strips:
+        strip.uncut = merge_intervals(strip.uncut)
+
+def get_edge_shapes(board):
+    """Return [shape, parent] for all of the Edge.Cuts shapes, including any inside footprints"""
+    shapes = [[drawing, board] for drawing in board.GetDrawings()
+              if isinstance(drawing, pcbnew.PCB_SHAPE) and drawing.GetLayer() == pcbnew.Edge_Cuts]
+    for footprint in board.GetFootprints():
+        for item in footprint.GraphicalItems():
+            if item.GetLayer() == pcbnew.Edge_Cuts and hasattr(item, "GetShape"):
+                shapes.append([item, footprint])
+    return shapes
+
+def get_edge_bounds(shapes):
+    """Return left, top, right, bottom of the edge cuts, measured along the center of the lines"""
+    bounds = []
+    for shape, _ in shapes:
+        box = shape.GetBoundingBox()
+        halfWidth = max(shape.GetWidth(), 0) // 2 # The bounding box includes the line width
+        bounds.append([box.GetLeft() + halfWidth, box.GetTop() + halfWidth,
+                       box.GetRight() - halfWidth, box.GetBottom() - halfWidth])
+    return (min(b[0] for b in bounds), min(b[1] for b in bounds),
+            max(b[2] for b in bounds), max(b[3] for b in bounds))
+
+def split_shape(shape):
+    """Split a segment, rectangle or polygon into (start, end) lines and (start, mid, end) arcs.
+
+    Returns an empty list for arcs, circles and curves since those can not lie along a v-score.
+    """
+    kind = shape.GetShape()
+    if kind == pcbnew.SHAPE_T_SEGMENT:
+        return [((shape.GetStart().x, shape.GetStart().y), (shape.GetEnd().x, shape.GetEnd().y))]
+    if kind == pcbnew.SHAPE_T_RECT:
+        x1, x2 = sorted([shape.GetStart().x, shape.GetEnd().x])
+        y1, y2 = sorted([shape.GetStart().y, shape.GetEnd().y])
+        r = shape.GetCornerRadius() if hasattr(shape, "GetCornerRadius") else 0 # KiCad 10
+        pieces = [((x1 + r, y1), (x2 - r, y1)), ((x2, y1 + r), (x2, y2 - r)),
+                  ((x2 - r, y2), (x1 + r, y2)), ((x1, y2 - r), (x1, y1 + r))]
+        pieces = [piece for piece in pieces if piece[0] != piece[1]]
+        if r > 0:
+            m = int(round(r * (1 - math.sqrt(0.5))))
+            pieces += [((x1, y1 + r), (x1 + m, y1 + m), (x1 + r, y1)), ((x2 - r, y1), (x2 - m, y1 + m), (x2, y1 + r)),
+                       ((x2, y2 - r), (x2 - m, y2 - m), (x2 - r, y2)), ((x1 + r, y2), (x1 + m, y2 - m), (x1, y2 - r))]
+        return pieces
+    if kind == pcbnew.SHAPE_T_POLY:
+        if shape.GetClass() == "MGRAPHIC": # KiCad 7 footprint polygons use relative coordinates
+            return []
+        pieces = []
+        polygons = shape.GetPolyShape()
+        for i in range(polygons.OutlineCount()):
+            outline = polygons.Outline(i)
+            points = [(outline.CPoint(p).x, outline.CPoint(p).y) for p in range(outline.PointCount())]
+            pieces += [(a, b) for a, b in zip(points, points[1:] + points[:1]) if a != b]
+        return pieces
+    return []
+
+def add_edge(board, points, width):
+    """Add a line (two points) or arc (three points) to Edge.Cuts"""
+    points = [pcbnew.VECTOR2I(int(x), int(y)) for x, y in points]
+    edge = pcbnew.PCB_SHAPE(board)
+    if len(points) == 3:
+        edge.SetShape(pcbnew.SHAPE_T_ARC)
+        edge.SetArcGeometry(points[0], points[1], points[2])
+    else:
+        edge.SetShape(pcbnew.SHAPE_T_SEGMENT)
+        edge.SetStart(points[0])
+        edge.SetEnd(points[1])
+    edge.SetLayer(pcbnew.Edge_Cuts)
+    edge.SetWidth(int(width))
+    board.Add(edge)
+
+def add_corner_mark(board, x, y, directionX, directionY, side):
+    """Add a small solid equilateral triangle to the top silkscreen, pointing into a corner of the panel.
+
+    The tip is exactly on the corner. directionX and directionY (1 or -1) point towards the middle of the panel.
+    """
+    outline = pcbnew.SHAPE_POLY_SET()
+    outline.NewOutline()
+    outline.Append(int(x), int(y))
+    near = int(round(side * math.cos(math.radians(75)))) # The sides are 15 and 75 degrees from the edge of the panel
+    far = int(round(side * math.cos(math.radians(15))))
+    outline.Append(int(x + directionX * far), int(y + directionY * near))
+    outline.Append(int(x + directionX * near), int(y + directionY * far))
+    mark = pcbnew.PCB_SHAPE(board)
+    mark.SetShape(pcbnew.SHAPE_T_POLY)
+    mark.SetPolyShape(outline)
+    mark.SetLayer(pcbnew.F_SilkS)
+    mark.SetWidth(0)
+    mark.SetFilled(True)
+    board.Add(mark)
+
+def join_edge_cuts(board, strips, width):
+    """Join the boards and rails together, by removing the edge cuts which touch the v-scores.
+
+    Where there is a straight edge on both sides of the v-score, both edges are removed and
+    the ends are joined with short cuts which cross the v-score. All other edges are left alone.
+    """
+    shapes = [[shape, parent, split_shape(shape)] for shape, parent in get_edge_shapes(board)]
+    for _, _, pieces in shapes:
+        for piece in pieces:
+            if len(piece) == 2:
+                for strip in strips:
+                    strip.addEdge(*piece)
+    for strip in strips:
+        strip.findSolid()
+    join_crossings(strips)
+
+    for shape, parent, pieces in shapes:
+        newPieces = []
+        changed = False
+        for piece in pieces:
+            parts = [piece]
+            if len(piece) == 2:
+                for strip in strips:
+                    if strip.touchedSide(*piece) is not None:
+                        start, end = sorted([strip.toStrip(piece[0]), strip.toStrip(piece[1])])
+                        remaining = subtract_intervals(start[0], end[0], strip.uncut)
+                        if remaining != [[start[0], end[0]]]:
+                            changed = True
+                            parts = [[strip.toBoard(strip.pointOnEdge(start, end, along)) for along in interval]
+                                     for interval in remaining]
+                        break # An edge can only touch one strip
+            newPieces += parts
+        if changed:
+            shapeWidth = shape.GetWidth()
+            # Use Remove, not Delete: KiCad's undo buffer still needs the shape when running as a plugin
+            parent.Remove(shape)
+            for piece in newPieces:
+                add_edge(board, piece, shapeWidth)
+
+    for strip in strips:
+        for cut in strip.bridges():
+            add_edge(board, cut, width)
+
+def count_panel_pieces(board):
+    """Return the number of separate pieces in the panel. 0 if the edge cuts are not valid closed outlines"""
+    outlines = pcbnew.SHAPE_POLY_SET()
+    try:
+        valid = board.GetBoardPolygonOutlines(outlines, False) # KiCad 10: aInferOutlineIfNecessary is mandatory
+    except TypeError:
+        valid = board.GetBoardPolygonOutlines(outlines)
+    return outlines.OutlineCount() if valid else 0
+
+def make_rectangle(left, top, right, bottom):
+    rectangle = pcbnew.SHAPE_POLY_SET()
+    rectangle.NewOutline()
+    for x, y in ((left, top), (right, top), (right, bottom), (left, bottom)):
+        rectangle.Append(int(x), int(y))
+    return rectangle
+
+def poly_intersection(a, b):
+    result = pcbnew.SHAPE_POLY_SET(a)
+    try:
+        result.BooleanIntersection(b)
+    except TypeError: # KiCad 7 and 8
+        result.BooleanIntersection(b, pcbnew.SHAPE_POLY_SET.PM_FAST)
+    return result
+
+def crop_zone(zone, bounds):
+    """Crop a zone to the bounds of the board. Returns the zone(s) which are left.
+
+    Zones often extend beyond the edge of the board, relying on the edge cuts to limit the fill.
+    That does not work on the panel: the zone would extend into the next board.
+    """
+    outline = zone.Outline()
+    box = outline.BBox()
+    if box.GetLeft() >= bounds[0] and box.GetTop() >= bounds[1] and \
+        box.GetRight() <= bounds[2] and box.GetBottom() <= bounds[3]:
+        return [zone]
+
+    outline = pcbnew.SHAPE_POLY_SET(outline)
+    outline.ClearArcs()
+    cropped = poly_intersection(outline, make_rectangle(*bounds))
+
+    # KiCad only saves the first outline of a zone. If cropping has split the zone, we need extra zones
+    pieces = list(range(cropped.OutlineCount()))
+    if len(pieces) > 1 and not zone.GetIsRuleArea():
+        # Ignore any pieces which are not filled on the original board: those are unconnected islands
+        filled = []
+        for i in pieces:
+            piece = pcbnew.SHAPE_POLY_SET()
+            piece.AddOutline(cropped.Outline(i))
+            if any(poly_intersection(piece, zone.GetFilledPolysList(layer)).OutlineCount() > 0
+                   for layer in zone.GetLayerSet().CuStack()):
+                filled.append(i)
+        pieces = filled or pieces[:1]
+
+    zones = [zone if i == 0 else duplicate_item(zone) for i in range(len(pieces))]
+    for i, newZone in zip(pieces, zones):
+        newOutline = newZone.Outline()
+        newOutline.RemoveAllContours()
+        newOutline.AddOutline(cropped.Outline(i))
+        for hole in range(cropped.HoleCount(i)):
+            newOutline.AddHole(cropped.Hole(i, hole), 0)
+        newZone.HatchBorder()
+    return zones
+
+def add_no_pour_area(board, bounds, name):
+    """Add a rule area which keeps zone fills - and only zone fills - away from a v-score"""
+    area = pcbnew.ZONE(board)
+    area.SetIsRuleArea(True)
+    if hasattr(area, "SetDoNotAllowZoneFills"): # KiCad 10
+        area.SetDoNotAllowZoneFills(True)
+    else:
+        area.SetDoNotAllowCopperPour(True)
+    area.SetDoNotAllowTracks(False)
+    area.SetDoNotAllowVias(False)
+    area.SetDoNotAllowPads(False)
+    area.SetDoNotAllowFootprints(False)
+    area.SetLayerSet(pcbnew.LSET.AllCuMask(board.GetCopperLayerCount()))
+    area.SetZoneName(name)
+    rectangle = make_rectangle(*bounds) # Keep a reference to the rectangle. AddOutline would crash without it
+    area.Outline().AddOutline(rectangle.Outline(0))
+    board.Add(area)
+
+def apply_pattern(pattern, number, original):
+    return pattern.replace("{n}", str(number)).replace("{orig}", original)
+
+def rename_nets(board, items, rename):
+    """Move the items onto their own set of nets. Based on KiKit's renameNets - thank you @yaqwsx
+
+    The original nets are deliberately left in place: when running as a plugin, KiCad's undo
+    buffer still needs them. Unused nets are not saved in the panel file.
+    """
+    connected = []
+    for item in items:
+        if isinstance(item, pcbnew.FOOTPRINT):
+            connected += list(item.Pads()) + list(item.GraphicalItems()) + list(item.Zones())
+        else:
+            connected.append(item)
+    newNets = {}
+    for item in connected:
+        if not hasattr(item, "GetNetname") or not hasattr(item, "SetNet"):
+            continue
+        name = item.GetNetname()
+        if name == "" or rename(name) == name:
+            continue
+        if name not in newNets:
+            newNets[name] = pcbnew.NETINFO_ITEM(board, rename(name))
+            board.Add(newNets[name])
+        item.SetNet(newNets[name])
+
+def rename_reference(board, footprint, rename):
+    """Rename a footprint without changing the artwork: the silkscreen shows the original reference"""
+    field = footprint.Reference()
+    reference = field.GetText()
+    if reference == "" or rename(reference) == reference:
+        return
+    if field.IsVisible():
+        text = pcbnew.PCB_TEXT(board)
+        text.SetText(reference)
+        text.SetLayer(field.GetLayer())
+        text.SetAttributes(field.GetAttributes())
+        text.SetIsKnockout(field.IsKnockout())
+        text.SetKeepUpright(False) # GetDrawRotation includes any keep upright rotation
+        text.SetTextAngle(field.GetDrawRotation())
+        text.SetPosition(field.GetTextPos())
+        board.Add(text)
+        field.SetVisible(False)
+    for item in footprint.GraphicalItems():
+        if hasattr(item, "GetText") and "${REFERENCE}" in item.GetText():
+            item.SetText(item.GetText().replace("${REFERENCE}", reference))
+    field.SetText(rename(reference))
+
+def rename_net_classes(board, projectFile, renames):
+    """Add the renamed nets to the net classes in the panel's project file. Does nothing if there is no project"""
+    try:
+        with open(projectFile, encoding='utf-8') as fp:
+            project = json.load(fp)
+        netSettings = project["net_settings"]
+    except (OSError, ValueError, KeyError):
+        return
+
+    patterns = netSettings.get("netclass_patterns") or []
+    assignments = netSettings.get("netclass_assignments") or {}
+    newPatterns = []
+    newAssignments = {}
+    for rename in renames:
+        for entry in patterns:
+            # The pattern can be a regular expression. Keep the ^ (start of string) at the start
+            anchor = "^" if entry["pattern"].startswith("^") else ""
+            newPatterns.append(dict(entry, pattern=anchor + rename(entry["pattern"][len(anchor):])))
+        for net, netClasses in assignments.items():
+            newAssignments[rename(net)] = netClasses
+    newPatterns = [entry for entry in newPatterns if entry not in patterns]
+    newAssignments = {net: c for net, c in newAssignments.items() if net not in assignments}
+    if not newPatterns and not newAssignments:
+        return
+
+    netSettings["netclass_patterns"] = patterns + newPatterns
+    if newAssignments:
+        netSettings["netclass_assignments"] = dict(assignments, **newAssignments)
+    with open(projectFile, 'w', encoding='utf-8') as fp:
+        json.dump(project, fp, indent=2)
+
+    # Update the open board too - if we can (KiCad 9 onwards). Otherwise the changes would be lost if the user saves it
+    settings = board.GetDesignSettings().m_NetSettings
+    if hasattr(settings, "SetNetclassPatternAssignment"):
+        for entry in newPatterns:
+            settings.SetNetclassPatternAssignment(entry["pattern"], entry["netclass"])
+        for net, netClasses in newAssignments.items():
+            for netClass in netClasses:
+                settings.SetNetclassPatternAssignment(net, netClass)
+        board.SynchronizeNetsAndNetClasses(False)
 
 class Panelizer():
     def __init__(self):
@@ -118,6 +566,14 @@ class Panelizer():
             "--exposeedge", action="store_true", help="Expose PCB bottom edge - e.g. for M.2 cards"
         )
         parser.add_argument(
+            "--renamenet", default="B{n}_{orig}",
+            help="How to rename the nets of each board. {n} is the board number, {orig} is the original name. Default B{n}_{orig}"
+        )
+        parser.add_argument(
+            "--renameref", default="{orig}_B{n}",
+            help="How to rename the components of each board. Default {orig}_B{n}. Use {orig} to keep the original names"
+        )
+        parser.add_argument(
             "--verbose", action='store_true', help="Verbose logging")
         return parser.parse_args(args)
 
@@ -142,6 +598,9 @@ class Panelizer():
         FIDUCIAL_CLAMP_CLEARANCE = 3.0 # mm
         FIDUCIAL_FOOTPRINT_BIG = "Fiducial_1.5mm_Mask3mm"
         FIDUCIAL_FOOTPRINT_SMALL = "Fiducial_1mm_Mask3mm"
+
+        # Silkscreen triangles in the corners of the panel
+        CORNER_MARK_SIDE = 1.27 # mm
 
         # Text for empty edges
         EMPTY_EDGE_TEXT = "Panelized"
@@ -198,6 +657,8 @@ class Panelizer():
         FIDUCIALS_TB = args.fiducialstb
         FIDUCIAL_POS = args.fiducialpos
         EXPOSED_EDGE = args.exposeedge
+        RENAME_NET = args.renamenet
+        RENAME_REF = args.renameref
 
         # Check if this is running in a plugin
         if board is None:
@@ -394,28 +855,28 @@ class Panelizer():
         fillerTool = pcbnew.ZONE_FILLER(board)
         fillerTool.Fill(board.Zones())
 
-        # Get dimensions of board
-        # Note: the bounding box width and height _include_ the Edge.Cuts line width.
-        #       We will subtract it.
-        boardWidth = board.GetBoardEdgesBoundingBox().GetWidth() # nm
-        boardHeight = board.GetBoardEdgesBoundingBox().GetHeight() # nm
-        boardCenter = board.GetBoardEdgesBoundingBox().GetCenter()
+        # Get dimensions of board, measured along the center of the edge cuts
+        # Include any edge cuts inside footprints: some boards use a footprint for the board outline
+        edgeShapes = get_edge_shapes(board)
+        if len(edgeShapes) == 0:
+            report += "Board has no edge cuts. Quitting.\n"
+            sysExit = 2
+            return sysExit, report
 
-        boardLeftEdge = boardCenter.x - boardWidth / 2
-        boardRightEdge = boardCenter.x + boardWidth / 2
-        boardTopEdge = boardCenter.y - boardHeight / 2
-        boardBottomEdge = boardCenter.y + boardHeight / 2
+        boardBounds = get_edge_bounds(edgeShapes)
+        cutWidth = max([shape.GetWidth() for shape, _ in edgeShapes])
+        if cutWidth <= 0:
+            cutWidth = int(0.1 * SCALE)
 
-        cutWidth = 0
-        drawings = board.GetDrawings()
-        for drawing in drawings:
-            if hasattr(drawing, "IsOnLayer") and hasattr(drawing, "GetWidth"):
-                if drawing.IsOnLayer(edgeLayerNumber):
-                    if drawing.GetWidth() > cutWidth:
-                        cutWidth = drawing.GetWidth()
-        #report += "Subtracting Edge.Cuts line width of {}mm.\n".format(cutWidth / SCALE)
-        boardWidth -= cutWidth
-        boardHeight -= cutWidth
+        boardWidth = boardBounds[2] - boardBounds[0] # nm
+        boardHeight = boardBounds[3] - boardBounds[1] # nm
+        boardCenter = pcbnew.VECTOR2I((boardBounds[0] + boardBounds[2]) // 2, (boardBounds[1] + boardBounds[3]) // 2)
+
+        # Include the Edge.Cuts line width when checking if items are inside the board
+        boardLeftEdge = boardBounds[0] - cutWidth / 2
+        boardRightEdge = boardBounds[2] + cutWidth / 2
+        boardTopEdge = boardBounds[1] - cutWidth / 2
+        boardBottomEdge = boardBounds[3] + cutWidth / 2
 
         # Print report
         report += (
@@ -428,6 +889,9 @@ class Panelizer():
         report += "Board dimensions: "
         report += "{:.2f} x ".format(boardWidth / SCALE)
         report += "{:.2f} mm.\n".format(boardHeight / SCALE)
+
+        singleWidth = boardWidth # The size of a single board, without the gap and v-score
+        singleHeight = boardHeight
 
         boardWidth += GAP_X * SCALE # convert mm to nm
         boardWidth += V_SCORE_WIDTH * SCALE # Add v-score width
@@ -495,14 +959,35 @@ class Panelizer():
         copperWeight = None
         orderingExtras = None
 
+        # The boards are numbered from 1, left to right then bottom to top. The original board is number 1.
+        # Keep a list of the items on each board so we can rename the nets and components later.
+        boardItems = {n: [] for n in range(1, (NUM_X * NUM_Y) + 1)}
+
+        def add_to_board(items):
+            for n, item in items:
+                board.Add(item)
+                if item.GetLayer() != edgeLayerNumber:
+                    boardItems[n].append(item)
+
+        def move_clear(item, pos):
+            """Move source items which are outside the bounding box, so they don't clash with the panel"""
+            if pos.y > boardBottomEdge: # If the item is below the bottom edge, move it below the rail
+                if pos.y < (boardBottomEdge + (2 * int(HORIZONTAL_EDGE_RAIL_WIDTH * SCALE))): # But only if in the way
+                    item.Move(pcbnew.VECTOR2I(0, int(HORIZONTAL_EDGE_RAIL_WIDTH * SCALE)))
+            elif pos.y < boardTopEdge: # If the item is above the top edge, move it above the panel
+                item.Move(pcbnew.VECTOR2I(0, int((-(NUM_Y - 1) * boardHeight) - (HORIZONTAL_EDGE_RAIL_WIDTH * SCALE))))
+            elif pos.x > boardRightEdge: # If the item is to the right, move it beyond the panel
+                item.Move(pcbnew.VECTOR2I(int(((NUM_X - 1) * boardWidth) + (VERTICAL_EDGE_RAIL_WIDTH * SCALE)), 0))
+            else: # elif pos.x < boardLeftEdge: # If the item is to the left, move it outside the rail
+                item.Move(pcbnew.VECTOR2I(int(-VERTICAL_EDGE_RAIL_WIDTH * SCALE), 0))
+
         # Array of tracks
-        # Note: Duplicate uses the same net name for the duplicated track.
-        #       This creates DRC unconnected net errors. (KiKit does this properly...)
         minTrackWidth = INVALID_WIDTH
         minViaDrill = INVALID_WIDTH
         tracks = board.GetTracks()
         newTracks = []
         for sourceTrack in tracks:  # iterate through each track to be copied
+            boardItems[1].append(sourceTrack)
             width = sourceTrack.GetWidth()
             if width < minTrackWidth:
                 minTrackWidth = width
@@ -524,16 +1009,16 @@ class Panelizer():
                         newTrack.Move(
                             pcbnew.VECTOR2I(xpos, ypos)
                         )  # move to correct location
-                        newTracks.append(newTrack)  # add to temporary list of tracks
+                        newTracks.append([(y * NUM_X) + x + 1, newTrack])  # add to temporary list of tracks
 
-        for track in newTracks:
-            board.Add(track)
+        add_to_board(newTracks)
 
         # Array of modules
         modules = board.GetFootprints()
         newModules = []
         prodIDs = []
         for sourceModule in modules:
+            boardItems[1].append(sourceModule)
             for logo in possibleLogos.keys():
                 if logo in sourceModule.GetFPIDAsString():
                     possibleLogos[logo][0] = True # Set 'seen' to True
@@ -543,7 +1028,7 @@ class Panelizer():
                 for x in range(0, NUM_X):  # iterate through x direction
                     for y in range(0, NUM_Y):  # iterate through y direction
                         if (x != 0) or (y != 0): # do not duplicate source object to location
-                            newModule = pcbnew.FOOTPRINT(sourceModule)
+                            newModule = duplicate_item(sourceModule)
                             ref = ""
                             if hasattr(newModule, "Reference"):
                                 ref = newModule.Reference().GetText()
@@ -556,7 +1041,7 @@ class Panelizer():
                             if EXPOSED_EDGE and (y == 1):
                                 ypos -= int(spacerHeight + V_SCORE_WIDTH * SCALE)
                             newModule.SetPosition(pcbnew.VECTOR2I(xpos,ypos))
-                            newModules.append(newModule)
+                            newModules.append([(y * NUM_X) + x + 1, newModule])
                             if hasattr(sourceModule, "HasProperty"):
                                 if sourceModule.HasProperty("PROD_ID"):
                                     prodIDs.append([sourceModule.GetPropertyNative("PROD_ID"), ref])
@@ -568,19 +1053,9 @@ class Panelizer():
                                         ref = sourceModule.Reference().GetText()
                                     prodIDs.append([sourceModule.GetPropertyNative("PROD_ID"), ref])
             else: # Move source modules which are outside the bounding box
-                # If the module is below the bottom edge and likely to clip the rail, move it below the rail
-                if pos.y > boardBottomEdge:
-                    if pos.y < (boardBottomEdge + (2 * int(HORIZONTAL_EDGE_RAIL_WIDTH * SCALE))):
-                        sourceModule.Move(pcbnew.VECTOR2I(0, int(HORIZONTAL_EDGE_RAIL_WIDTH * SCALE)))
-                elif pos.y < boardTopEdge: # If the module is above the top edge, move it above the panel
-                    sourceModule.Move(pcbnew.VECTOR2I(0, int((-(NUM_Y - 1) * boardHeight) - (HORIZONTAL_EDGE_RAIL_WIDTH * SCALE))))
-                elif pos.x > boardRightEdge: # If the module is to the right, move it beyond the panel
-                    sourceModule.Move(pcbnew.VECTOR2I(int(((NUM_X - 1) * boardWidth) + (VERTICAL_EDGE_RAIL_WIDTH * SCALE)), 0))
-                else: # elif pos.x < boardLeftEdge: # If the module is to the left, move it outside the rail
-                    sourceModule.Move(pcbnew.VECTOR2I(int(-VERTICAL_EDGE_RAIL_WIDTH * SCALE), 0))
+                move_clear(sourceModule, pos)
 
-        for module in newModules:
-            board.Add(module)
+        add_to_board(newModules)
 
         for logo in possibleLogos.keys():
             if possibleLogos[logo][0] == True: # if seen
@@ -589,38 +1064,35 @@ class Panelizer():
                 break
 
         # Array of zones
-        modules = board.GetFootprints()
         newZones = []
-        for a in range(0, board.GetAreaCount()):
-            for x in range(0, NUM_X):  # iterate through x direction
-                for y in range(0, NUM_Y):  # iterate through y direction
-                    if (x != 0) or (y != 0):  # do not duplicate source object to location
-                        sourceZone = board.GetArea(a)
-                        # 10.0.5 Fix: ZONE.Duplicate() missing 1 required positional argument: 'addToParentGroup'
-                        # Based on KiKit v1.8.1 - thank you @yaqwsx
-                        # Duplicate a zone without adding it to its parent group.
-                        # KiCad 10.0.5 requires the addToParentGroup argument, while KiCad 9 and
-                        # earlier KiCad 10 releases expose only the zero-argument signature.
-                        # Cast the duplicate to ZONE.
-                        try:
-                            newZone = pcbnew.Cast_to_ZONE(sourceZone.Duplicate(False))
-                        except TypeError:
-                            newZone = sourceZone.Duplicate()
-                        newZone.SetNet(sourceZone.GetNet())
-                        xpos = int(x * boardWidth)
-                        ypos = int(-y * boardHeight)
-                        if EXPOSED_EDGE and (y == 1):
-                            centre = pcbnew.VECTOR2I(boardCenter.x, boardCenter.y)
-                            angle = pcbnew.EDA_ANGLE(1800, pcbnew.TENTHS_OF_A_DEGREE_T)
-                            newZone.Rotate(centre, angle)
-                            ypos -= int(spacerHeight + V_SCORE_WIDTH * SCALE)
-                        newZone.Move(
-                            pcbnew.VECTOR2I(xpos, ypos)
-                        )
-                        newZones.append(newZone)
+        for boardZone in list(board.Zones()):
+            sourceZones = crop_zone(boardZone, boardBounds)
+            if len(sourceZones) == 0: # The zone is completely outside the board
+                move_clear(boardZone, boardZone.Outline().BBox().GetCenter())
+                boardItems[1].append(boardZone)
+            for sourceZone in sourceZones:
+                if sourceZone is boardZone:
+                    boardItems[1].append(sourceZone)
+                else:
+                    newZones.append([1, sourceZone]) # Cropping split the zone in two (or more)
+                for x in range(0, NUM_X):  # iterate through x direction
+                    for y in range(0, NUM_Y):  # iterate through y direction
+                        if (x != 0) or (y != 0):  # do not duplicate source object to location
+                            newZone = duplicate_item(sourceZone)
+                            newZone.SetNet(sourceZone.GetNet())
+                            xpos = int(x * boardWidth)
+                            ypos = int(-y * boardHeight)
+                            if EXPOSED_EDGE and (y == 1):
+                                centre = pcbnew.VECTOR2I(boardCenter.x, boardCenter.y)
+                                angle = pcbnew.EDA_ANGLE(1800, pcbnew.TENTHS_OF_A_DEGREE_T)
+                                newZone.Rotate(centre, angle)
+                                ypos -= int(spacerHeight + V_SCORE_WIDTH * SCALE)
+                            newZone.Move(
+                                pcbnew.VECTOR2I(xpos, ypos)
+                            )
+                            newZones.append([(y * NUM_X) + x + 1, newZone])
 
-        for zone in newZones:
-            board.Add(zone)
+        add_to_board(newZones)
 
         # Array of drawing objects
         drawings = board.GetDrawings()
@@ -656,8 +1128,12 @@ class Panelizer():
                                 orderingExtras = ""
                             orderingExtras += line + "\n"
             pos = sourceDrawing.GetPosition() # Check if drawing is outside the bounding box
-            if pos.x >= boardLeftEdge and pos.x <= boardRightEdge and \
-                pos.y >= boardTopEdge and pos.y <= boardBottomEdge:
+            # The position of an arc is its center, which can be outside the board. Always include the edge cuts.
+            isEdge = isinstance(sourceDrawing, pcbnew.PCB_SHAPE) and sourceDrawing.GetLayer() == edgeLayerNumber
+            if not isEdge: # Don't keep a list of the edge cuts: they have no net and will be modified later
+                boardItems[1].append(sourceDrawing)
+            if isEdge or (pos.x >= boardLeftEdge and pos.x <= boardRightEdge and \
+                pos.y >= boardTopEdge and pos.y <= boardBottomEdge):
                 for x in range(0, NUM_X):  # iterate through x direction
                     for y in range(0, NUM_Y):  # iterate through y direction
                         if (x != 0) or (y != 0):  # do not duplicate source object to location
@@ -672,74 +1148,56 @@ class Panelizer():
                             newDrawing.Move(
                                 pcbnew.VECTOR2I(xpos, ypos)
                             )
-                            newDrawings.append(newDrawing)
+                            newDrawings.append([(y * NUM_X) + x + 1, newDrawing])
             else: # Move source drawings which are outside the bounding box
                 #if txt is not None: # Copy all text outside the bounding box to the report
                 #    report += txt + "\n"
-                if pos.y > boardBottomEdge: # If the drawing is below the bottom edge, move it below the rail
-                    if pos.y < (boardBottomEdge + (2 * int(HORIZONTAL_EDGE_RAIL_WIDTH * SCALE))): # But only if in the way
-                        sourceDrawing.Move(pcbnew.VECTOR2I(0, int(HORIZONTAL_EDGE_RAIL_WIDTH * SCALE)))
-                elif pos.y < boardTopEdge: # If the drawing is above the top edge, move it above the panel
-                    sourceDrawing.Move(pcbnew.VECTOR2I(0, int((-(NUM_Y - 1) * boardHeight) - (HORIZONTAL_EDGE_RAIL_WIDTH * SCALE))))
-                elif pos.x > boardRightEdge: # If the drawing is to the right, move it beyond the panel
-                    sourceDrawing.Move(pcbnew.VECTOR2I(int(((NUM_X - 1) * boardWidth) + (VERTICAL_EDGE_RAIL_WIDTH * SCALE)), 0))
-                else: # elif pos.x < boardLeftEdge: # If the drawing is to the left, move it outside the rail
-                    sourceDrawing.Move(pcbnew.VECTOR2I(int(-VERTICAL_EDGE_RAIL_WIDTH * SCALE), 0))
+                move_clear(sourceDrawing, pos)
 
-        for drawing in newDrawings:
-            board.Add(drawing)
+        add_to_board(newDrawings)
+
+        # The left edge of each column and the top edge of each row. Row 0 is at the bottom
+        columnLeft = [boardBounds[0] + int(x * boardWidth) for x in range(0, NUM_X)]
+        rowTop = [boardBounds[1] - int(y * boardHeight) for y in range(0, NUM_Y)]
+        if EXPOSED_EDGE and (NUM_Y == 2):
+            rowTop[1] -= int(spacerHeight + V_SCORE_WIDTH * SCALE)
 
         # Get dimensions and center coordinate of entire array (without siderails to be added shortly)
-        arrayWidth = board.GetBoardEdgesBoundingBox().GetWidth()
-        arrayWidth -= cutWidth
-        arrayHeight = board.GetBoardEdgesBoundingBox().GetHeight()
-        arrayHeight -= cutWidth
-        arrayCenter = board.GetBoardEdgesBoundingBox().GetCenter()
+        arrayLeft = columnLeft[0]
+        arrayRight = columnLeft[-1] + singleWidth
+        arrayTop = rowTop[-1]
+        arrayBottom = rowTop[0] + singleHeight
+        arrayCenter = pcbnew.VECTOR2I((arrayLeft + arrayRight) // 2, (arrayTop + arrayBottom) // 2)
 
-        spacerLeft = arrayCenter.x - arrayWidth / 2
-        spacerRight = arrayCenter.x + arrayWidth / 2
-        spacerTop = arrayCenter.y - spacerHeight / 2
-        spacerBottom = arrayCenter.y + spacerHeight / 2
-
-        # SFE: On SFE panels, we keep all the existing edge cuts and let JLCPCB figure out which are
-        #      true edges and which are v-scores. Also, if the edges are not straight lines, it gets
-        #      complicated quickly. (The original version of this panelizer only worked on rectangular
-        #      boards.) (Use KiKit if you want to avoid the redundant edge cuts.)
-        #
-        # Erase all existing edgeCuts objects (individual board outlines)
-        #drawings = board.GetDrawings()
-        #for drawing in drawings:
-        #    if drawing.IsOnLayer(edgeLayerNumber):
-        #        drawing.DeleteStructure()
+        spacerLeft = arrayLeft
+        spacerRight = arrayRight
+        spacerTop = rowTop[-1] + singleHeight + int(V_SCORE_WIDTH * SCALE)
+        spacerBottom = rowTop[0] - int(V_SCORE_WIDTH * SCALE)
 
         # Rail Edge.Cuts
         v_score_top_outer = int(
-            arrayCenter.y
-            - arrayHeight / 2
+            arrayTop
             - GAP_Y * SCALE
             - V_SCORE_WIDTH * SCALE
             - HORIZONTAL_EDGE_RAIL_WIDTH * SCALE
             )
         v_score_top_inner = int(v_score_top_outer + HORIZONTAL_EDGE_RAIL_WIDTH * SCALE)
         v_score_bottom_outer = int(
-            arrayCenter.y
-            + arrayHeight / 2
+            arrayBottom
             + GAP_Y * SCALE
             + V_SCORE_WIDTH * SCALE
             + HORIZONTAL_EDGE_RAIL_WIDTH * SCALE
             )
         v_score_bottom_inner = int(v_score_bottom_outer - HORIZONTAL_EDGE_RAIL_WIDTH * SCALE)
         v_score_left_outer = int(
-            arrayCenter.x
-            - arrayWidth / 2
+            arrayLeft
             - GAP_X * SCALE
             - V_SCORE_WIDTH * SCALE
             - VERTICAL_EDGE_RAIL_WIDTH * SCALE
             )
         v_score_left_inner = v_score_left_outer + VERTICAL_EDGE_RAIL_WIDTH * SCALE
         v_score_right_outer = int(
-            arrayCenter.x
-            + arrayWidth / 2
+            arrayRight
             + ((GAP_X * SCALE) if (not REMOVE_RIGHT) else 0.0)
             + V_SCORE_WIDTH * SCALE
             + VERTICAL_EDGE_RAIL_WIDTH * SCALE
@@ -827,19 +1285,14 @@ class Panelizer():
             pass # report += "Adding no rails.\n"
 
         # Add rail cuts - if any
-        for cut in edgeCuts:
-            edge = pcbnew.PCB_SHAPE(board)
-            board.Add(edge)
-            edge.SetStart(pcbnew.VECTOR2I(int(cut[0]), int(cut[1])))
-            edge.SetEnd(pcbnew.VECTOR2I(int(cut[2]), int(cut[3])))
-            edge.SetLayer(edgeLayerNumber)
+        for railCut in edgeCuts:
+            add_edge(board, [railCut[:2], railCut[2:]], cutWidth)
 
         # Re-calculate board dimensions with new edge cuts
-        panelWidth = board.GetBoardEdgesBoundingBox().GetWidth()
-        panelWidth -= cutWidth
-        panelHeight = board.GetBoardEdgesBoundingBox().GetHeight()
-        panelHeight -= cutWidth
-        panelCenter = board.GetBoardEdgesBoundingBox().GetCenter()
+        panelBounds = get_edge_bounds(get_edge_shapes(board))
+        panelWidth = panelBounds[2] - panelBounds[0]
+        panelHeight = panelBounds[3] - panelBounds[1]
+        panelCenter = pcbnew.VECTOR2I((panelBounds[0] + panelBounds[2]) // 2, (panelBounds[1] + panelBounds[3]) // 2)
 
         # Absolute edges of v-scoring
         vscore_top = (
@@ -863,34 +1316,27 @@ class Panelizer():
             - V_SCORE_LINE_LENGTH_BEYOND_BOARD * SCALE
         )
 
+        # Find the strips between the boards, rails and spacer. Each strip contains a v-score or a gap
+        columnStrips = [[columnLeft[x - 1] + singleWidth, columnLeft[x]] for x in range(1, NUM_X)]
+        rightStrips = []
+        if VERTICAL_EDGE_RAIL_WIDTH > 0.0:
+            columnStrips.insert(0, [int(v_score_left_inner), arrayLeft])
+            rightStrips.append([arrayRight, int(v_score_right_inner)])
+
         # Vertical v-scores
         # Add v-scores only if vertical gaps (running top to bottom, defined in X)
         # are <= V_SCORE_WIDTH. Unless REMOVE_RIGHT is true.
-        v_score_x = []
-        
+        gapsX = []
         if GAP_X <= V_SCORE_WIDTH:
-            if VERTICAL_EDGE_RAIL_WIDTH > 0:
-                RANGE_START = 0
-                RANGE_END = NUM_X + 1
-            else:
-                RANGE_START = 1
-                RANGE_END = NUM_X
-            for x in range(RANGE_START, RANGE_END):
-                v_score_x.append(
-                    arrayCenter.x
-                    - arrayWidth / 2
-                    - GAP_X * SCALE / 2
-                    - V_SCORE_WIDTH * SCALE / 2
-                    + boardWidth * x
-                )
+            strips = [Strip(True, low, high) for low, high in columnStrips + rightStrips]
         else:
-            # Board has vertical gaps. Check REMOVE_RIGHT
+            gapsX = list(columnStrips)
+            strips = []
             if REMOVE_RIGHT:
-                v_score_x.append(
-                    arrayCenter.x
-                    + arrayWidth / 2
-                    + V_SCORE_WIDTH * SCALE / 2
-                )
+                strips = [Strip(True, low, high) for low, high in rightStrips]
+            else:
+                gapsX += rightStrips
+        v_score_x = [strip.center() for strip in strips]
 
         for x_loc in v_score_x:
             v_score_line = pcbnew.PCB_SHAPE(board)
@@ -915,32 +1361,21 @@ class Panelizer():
         # Horizontal v-scores
         # Add v-scores only if the horizontal gaps (running left to right, defined in Y)
         # are <= V_SCORE_WIDTH. Ignore for larger gaps.
-        v_score_y = []
-
+        gapsY = []
         if EXPOSED_EDGE and (NUM_Y == 2):
-            v_score_y.append(
-                spacerBottom
-                + V_SCORE_WIDTH * SCALE / 2
-            )
-            v_score_y.append(
-                spacerTop
-                - V_SCORE_WIDTH * SCALE / 2
-            )
-        elif GAP_Y <= V_SCORE_WIDTH:
-            if HORIZONTAL_EDGE_RAIL_WIDTH > 0:
-                RANGE_START = 0
-                RANGE_END = NUM_Y + 1
-            else:
-                RANGE_START = 1
-                RANGE_END = NUM_Y
-            for y in range(RANGE_START, RANGE_END):
-                v_score_y.append(
-                    arrayCenter.y
-                    - arrayHeight / 2
-                    - GAP_Y * SCALE / 2
-                    - V_SCORE_WIDTH * SCALE / 2
-                    + boardHeight * y
-                )
+            rowStrips = [[spacerBottom, rowTop[0]], [rowTop[1] + singleHeight, spacerTop]]
+        else:
+            rowStrips = [[rowTop[y] + singleHeight, rowTop[y - 1]] for y in range(1, NUM_Y)]
+            if HORIZONTAL_EDGE_RAIL_WIDTH > 0.0:
+                rowStrips.insert(0, [int(v_score_top_inner), arrayTop])
+                rowStrips.append([arrayBottom, int(v_score_bottom_inner)])
+        if GAP_Y <= V_SCORE_WIDTH:
+            horizontalStrips = [Strip(False, low, high) for low, high in rowStrips]
+        else:
+            horizontalStrips = []
+            gapsY = rowStrips
+        v_score_y = [strip.center() for strip in horizontalStrips]
+        strips += horizontalStrips
 
         for y_loc in v_score_y:
             v_score_line = pcbnew.PCB_SHAPE(board)
@@ -963,48 +1398,8 @@ class Panelizer():
             board.Add(v_score_text)
 
         # Add route out text
-        route_outs = []
-        if GAP_X > 0.0:
-            if VERTICAL_EDGE_RAIL_WIDTH > 0.0:
-                RANGE_START = 0
-                if not REMOVE_RIGHT:
-                    RANGE_END = NUM_X + 1
-                else:
-                    RANGE_END = NUM_X
-            else:
-                RANGE_START = 1
-                RANGE_END = NUM_X
-            for x in range(RANGE_START, RANGE_END):
-                route_outs.append([
-                    int(
-                        arrayCenter.x
-                        - arrayWidth / 2
-                        - GAP_X * SCALE / 2
-                        - V_SCORE_WIDTH * SCALE / 2
-                        + boardWidth * x
-                    ),
-                    int(arrayCenter.y),
-                    900
-                ])
-        if GAP_Y > 0.0:
-            if HORIZONTAL_EDGE_RAIL_WIDTH > 0.0:
-                RANGE_START = 0
-                RANGE_END = NUM_Y + 1
-            else:
-                RANGE_START = 1
-                RANGE_END = NUM_Y
-            for y in range(RANGE_START, RANGE_END):
-                route_outs.append([
-                    int(arrayCenter.x),
-                    int(
-                        arrayCenter.y
-                        - arrayHeight / 2
-                        - GAP_Y * SCALE / 2
-                        - V_SCORE_WIDTH * SCALE / 2
-                        + boardHeight * y
-                    ),
-                    0
-                ])
+        route_outs = [[(low + high) // 2, arrayCenter.y, 900] for low, high in gapsX]
+        route_outs += [[arrayCenter.x, (low + high) // 2, 0] for low, high in gapsY]
         for pos in route_outs:
             route_text = pcbnew.PCB_TEXT(board)
             route_text.SetText("ROUTE OUT")
@@ -1226,15 +1621,62 @@ class Panelizer():
             titleblock_text.SetTextAngle(pcbnew.EDA_ANGLE(-900, pcbnew.TENTHS_OF_A_DEGREE_T))
             board.Add(titleblock_text)
 
+        # Mark the corners of the panel. JLCPCB appear to calculate the panel size from the extremes of the copper
+        # and silk, not the edge cuts. Without rails, the corners are on the boards themselves - so don't mark those
+        if HORIZONTAL_EDGE_RAIL_WIDTH > 0.0 or VERTICAL_EDGE_RAIL_WIDTH > 0.0:
+            for x, directionX in ((panelBounds[0], 1), (panelBounds[2], -1)):
+                for y, directionY in ((panelBounds[1], 1), (panelBounds[3], -1)):
+                    add_corner_mark(board, x, y, directionX, directionY, CORNER_MARK_SIDE * SCALE)
+
         # Finally, refill the zones
         # This prevents the badness reported in #21
+        # Do this before joining the boards together and renaming the nets, so that the fills
+        # still respect the outline of each individual board and the net classes
         report += "Zones refilled by Panelizer.\n"
+        # The connectivity needs to include the new items. Without this, inner layer zones can flood over
+        # through-hole pads on other nets (pads set to "F.Cu, B.Cu and connected layers")
+        board.BuildConnectivity()
         fillerTool = pcbnew.ZONE_FILLER(board)
         fillerTool.Fill(board.Zones())
+
+        # Join the boards and rails together to form a one-piece panel
+        join_edge_cuts(board, strips, cutWidth)
+        pieces = count_panel_pieces(board)
+        if pieces == 1:
+            report += "The panel edge cuts form a single piece.\n"
+        elif pieces == 0:
+            report += "Warning: the panel edge cuts are not valid closed outlines. Please check the edge cuts on the original board.\n"
+            sysExit = 1
+        else:
+            report += "Warning: the panel is in {} separate pieces. Boards can only be joined where they have straight edges along the v-scores.\n".format(pieces)
+            sysExit = 1
+
+        # The zone fills were previously limited by the edge cuts on each side of the v-score.
+        # Add rule areas so nothing changes if the zones are refilled by the user, DRC or when plotting.
+        if len(list(board.Zones())) > 0:
+            for strip in strips:
+                low = strip.sides[0] - board.GetDesignSettings().m_CopperEdgeClearance
+                high = strip.sides[1] + board.GetDesignSettings().m_CopperEdgeClearance
+                if strip.vertical:
+                    add_no_pour_area(board, [low, panelBounds[1], high, panelBounds[3]], V_SCORE_TEXT)
+                else:
+                    add_no_pour_area(board, [panelBounds[0], low, panelBounds[2], high], V_SCORE_TEXT)
+
+        # Give the nets and components on each board unique names
+        netRenames = []
+        for n, items in boardItems.items():
+            netRenames.append(lambda name, n=n: apply_pattern(RENAME_NET, n, name))
+            rename_nets(board, items, netRenames[-1])
+            for item in items:
+                if isinstance(item, pcbnew.FOOTPRINT):
+                    rename_reference(board, item, lambda name, n=n: apply_pattern(RENAME_REF, n, name))
 
         # Save output
         board.SetFileName(panelOutputFile)
         board.Save(panelOutputFile)
+
+        # Saving the board also saves the project. Add the renamed nets to the net classes
+        rename_net_classes(board, os.path.splitext(panelOutputFile)[0] + ".kicad_pro", netRenames)
 
         # Warn if panel is under 70x70mm
         if panelWidth / SCALE < 70 or panelHeight / SCALE < 70:
