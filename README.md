@@ -21,7 +21,7 @@ Each copy of the board has its own unique net names and part references. The boa
 * References are given a suffix: `R1` becomes `R1_PCB1`, `R1_PCB2`, etc. These are what you will see in the panel BOM and position files. The silkscreen does not change: it still shows `R1`.
 * If you would prefer to keep the original names, run the panelizer in the Command Prompt and use `--renameref {orig}` and / or `--renamenet {orig}`.
 
-The panelizer also adds a rule area along each v-score. These keep zone fills away from the v-score if you refill the zones on the panel. They have no effect on the Gerber files.
+The panelizer also adds a rule area along each v-score. These keep zone fills away from the v-score if you refill the zones on the panel. They have no effect on the Gerber files. The width of the rule area is defined by the `m_CopperEdgeClearance` setting. Please check the `Copper to edge clearance` setting in Board Setup \ Design Rules \ Constraints. Change this on your original board, before you panelize it. JLCPCB will accept 0.20mm.
 
 If a zone extends beyond the edge of the board, it is cropped to the size of the board.
 
