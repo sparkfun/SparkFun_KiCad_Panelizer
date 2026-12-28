@@ -6,6 +6,8 @@ import pathlib
 import json
 import sys
 
+from fbp_to_python import update, FbpError
+
 src_path = path.join(path.dirname(__file__),'..','SparkFunKiCadPanelizer')
 version_path = path.join(src_path, 'resource', '_version.py')
 
@@ -13,6 +15,22 @@ metadata_template = path.join(path.dirname(__file__),'metadata_template.json')
 resources_path = path.join(path.dirname(__file__),'resources')
 
 build_path = path.join('build')
+
+fbp_path = path.join(path.dirname(__file__),'..','text_dialog.fbp')
+dialog_path = path.join(src_path, 'dialog', 'dialog_text_base.py')
+
+# Convert text_dialog.fbp into dialog_text_base.py. The file is only changed if it needs to be
+# Use --skip-dialog to keep the existing dialog_text_base.py (if you created it with wxFormBuilder)
+if '--skip-dialog' not in sys.argv:
+    try:
+        if update(fbp_path, dialog_path):
+            print('Updated dialog_text_base.py from text_dialog.fbp')
+        else:
+            print('dialog_text_base.py is up to date')
+    except FbpError as e:
+        sys.exit('Could not convert text_dialog.fbp: {}\n'
+                 'Either add support for this to fbp_to_python.py, or generate dialog_text_base.py '
+                 'using wxFormBuilder and run build.py --skip-dialog'.format(e))
 
 # Delete build and recreate
 try:

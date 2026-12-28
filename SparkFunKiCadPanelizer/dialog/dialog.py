@@ -36,6 +36,34 @@ def get_btn_bitmap(bitmap):
     png = wx.Bitmap(path, wx.BITMAP_TYPE_PNG)
     return wx.BitmapBundle(png)
 
+class IconPanel(wx.Panel):
+    """A small icon which can be clicked. The background is transparent"""
+    def __init__(self, parent, bitmap, handler):
+        wx.Panel.__init__(self, parent, style=wx.BORDER_NONE)
+        self.bitmap = bitmap
+        self.SetMinSize(bitmap.GetPreferredBitmapSizeFor(self))
+        self.SetCursor(wx.Cursor(wx.CURSOR_HAND))
+        self.DisableFocusFromKeyboard()
+        self.Bind(wx.EVT_PAINT, self.OnPaint)
+        self.Bind(wx.EVT_LEFT_UP, handler)
+
+    def OnPaint(self, event):
+        wx.PaintDC(self).DrawBitmap(self.bitmap.GetBitmapFor(self), 0, 0, True)
+
+def set_btn_bitmap(button, bitmap, handler):
+    """Give the button a bitmap. Returns the button - or its replacement"""
+    if wx.Platform != "__WXMSW__":
+        button.SetBitmap(get_btn_bitmap(bitmap))
+        button.SetInitialSize() # Update the minimum size now that the button has a bitmap
+        return button
+
+    # On Windows, buttons have a solid background which does not match the background of the notebook page.
+    # Replace the button with a transparent icon
+    icon = IconPanel(button.GetParent(), get_btn_bitmap(bitmap), handler)
+    button.GetContainingSizer().Replace(button, icon)
+    button.Destroy()
+    return icon
+
 def ParseFloat(InputString, DefaultValue=0.0):
     value = DefaultValue
     if InputString != "":
@@ -52,10 +80,11 @@ class Dialog(dialog_text_base.DialogPanelBase):
 
         self.panel = DialogPanel(self, config, layertable, ordering, panelizer, func)
 
-        best_size = self.panel.BestSize
-        # hack for some gtk themes that incorrectly calculate best size
-        best_size.IncBy(dx=0, dy=30)
-        self.SetClientSize(best_size)
+        # Size the dialog to fit the contents. This also sets the minimum size
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        sizer.Add(self.panel, 1, wx.EXPAND)
+        self.SetSizerAndFit(sizer)
+        self.Centre(wx.BOTH)
 
         self.SetTitle(_APP_NAME + " - " + _APP_VERSION)
 
@@ -218,21 +247,17 @@ class GeneralPanel(dialog_text_base.GeneralPanelBase):
     def __init__(self, parent):
         dialog_text_base.GeneralPanelBase.__init__(self, parent)
 
-        self.m_buttonGapsVerticalHelp.SetLabelText("")
         # Icon by Icons8 https://icons8.com : https://icons8.com/icon/63308/info
-        self.m_buttonGapsVerticalHelp.SetBitmap(get_btn_bitmap("info-15.png"))
+        self.m_buttonGapsVerticalHelp = set_btn_bitmap(self.m_buttonGapsVerticalHelp, "info-15.png", self.ClickGapsVerticalHelp)
 
-        self.m_buttonGapsHorizontalHelp.SetLabelText("")
         # Icon by Icons8 https://icons8.com : https://icons8.com/icon/63308/info
-        self.m_buttonGapsHorizontalHelp.SetBitmap(get_btn_bitmap("info-15.png"))
+        self.m_buttonGapsHorizontalHelp = set_btn_bitmap(self.m_buttonGapsHorizontalHelp, "info-15.png", self.ClickGapsHorizontalHelp)
 
-        self.m_buttonFiducialsHelp.SetLabelText("")
         # Icon by Icons8 https://icons8.com : https://icons8.com/icon/63308/info
-        self.m_buttonFiducialsHelp.SetBitmap(get_btn_bitmap("info-15.png"))
+        self.m_buttonFiducialsHelp = set_btn_bitmap(self.m_buttonFiducialsHelp, "info-15.png", self.ClickFiducialsHelp)
 
-        self.m_buttonEdgeHelp.SetLabelText("")
         # Icon by Icons8 https://icons8.com : https://icons8.com/icon/63308/info
-        self.m_buttonEdgeHelp.SetBitmap(get_btn_bitmap("info-15.png"))
+        self.m_buttonEdgeHelp = set_btn_bitmap(self.m_buttonEdgeHelp, "info-15.png", self.ClickEdgeHelp)
 
     def ClickGapsVerticalHelp( self, event ):
         wx.MessageBox("\
@@ -289,7 +314,13 @@ class VScorePanel(dialog_text_base.VScorePanelBase):
 
         self.Layout()
         self.LayersGrid.SetColSize(0, 50)
-        self.LayersGrid.SetColSize(1, self.GetParent().GetClientSize().x - 80)
+        self.LayersGrid.Bind(wx.EVT_SIZE, self.OnLayersGridSize)
+
+    def OnLayersGridSize(self, event):
+        # Make the Layer column fill the remaining width
+        width = self.LayersGrid.GetClientSize().x - self.LayersGrid.GetRowLabelSize() - self.LayersGrid.GetColSize(0)
+        self.LayersGrid.SetColSize(1, max(width, 100))
+        event.Skip()
 
     def OnLayersGridCellClicked(self, event):
         self.LayersGrid.ClearSelection()
