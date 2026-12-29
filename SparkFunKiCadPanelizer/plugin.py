@@ -9,6 +9,34 @@ from .dialog import Dialog
 
 from .panelizer.panelizer import Panelizer
 
+class PanelizerProgress():
+    """Show the progress of the panelizer in a dialog"""
+    def __init__(self, parent):
+        self.parent = parent
+        self.dialog = None
+
+    def update(self, percent, message):
+        if self.dialog is None:
+            # Don't create the dialog until now, otherwise it would be on top of the "save the PCB" question.
+            # There is no cancel button: that would leave the user with a half-finished panel open in the PCB Editor.
+            # The size is set by the first message. The spaces allow for the longer ones
+            self.dialog = wx.ProgressDialog("SparkFun KiCad Panelizer", message + " " * 40, maximum=100,
+                parent=self.parent, style=wx.PD_APP_MODAL | wx.PD_AUTO_HIDE | wx.PD_ELAPSED_TIME)
+        if percent < 100:
+            self.dialog.Update(percent, message)
+        else:
+            self.close()
+
+    def close(self):
+        if self.dialog is not None:
+            # Destroy does not delete the dialog until the next idle event. On Windows, the other windows
+            # stay disabled until then - including the message boxes that we are about to show. So, do it now
+            self.dialog.Destroy()
+            eventLoop = wx.EventLoopBase.GetActive()
+            if eventLoop is not None:
+                eventLoop.ProcessIdle()
+            self.dialog = None
+
 class PanelizerPlugin(pcbnew.ActionPlugin, object):
 
     def __init__(self):
@@ -161,7 +189,11 @@ class PanelizerPlugin(pcbnew.ActionPlugin, object):
             board = pcbnew.GetBoard()
 
             if board is not None:
-                sysExit, report = p_panelizer.startPanelizerCommand(command, board, self.ordering_instructions, self.logger)
+                progress = PanelizerProgress(dlg.GetParent())
+                try:
+                    sysExit, report = p_panelizer.startPanelizerCommand(command, board, self.ordering_instructions, self.logger, progress.update)
+                finally:
+                    progress.close() # Close the dialog if the panelizer stopped early
                 logWarn = logging.INFO
                 if sysExit >= 1:
                     logWarn = logging.WARNING
