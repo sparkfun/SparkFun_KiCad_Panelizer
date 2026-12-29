@@ -14,6 +14,8 @@
 import json
 import math
 import os
+import shlex
+import subprocess
 import sys
 from argparse import ArgumentParser
 import pcbnew
@@ -399,6 +401,46 @@ def add_no_pour_area(board, bounds, name):
     area.Outline().AddOutline(rectangle.Outline(0))
     board.Add(area)
 
+def fill_zones(board, zones):
+    zoneList = pcbnew.ZONES()
+    for zone in zones:
+        zoneList.append(zone)
+    pcbnew.ZONE_FILLER(board).Fill(zoneList)
+
+def get_command_line(command, boardFile):
+    """Return the complete command line entry which repeats this panel
+
+    Args:
+        command - the list of command line args. The path of the board is added if it is not included
+        boardFile - the path of the original board
+    """
+    # Use complete paths, so that it works from any directory
+    command = list(command)
+    boardFile = os.path.abspath(boardFile)
+    for option in ("-p", "--path"):
+        if option in command[:-1]:
+            command[command.index(option) + 1] = boardFile
+            break
+    else:
+        if not any(arg.startswith(("-p", "--path=")) for arg in command):
+            command = ["-p", boardFile] + command
+    command = [os.path.abspath(__file__)] + command
+
+    if sys.platform != "win32":
+        return "python3 " + " ".join(shlex.quote(arg) for arg in command)
+
+    quoted = []
+    for arg in command:
+        text = subprocess.list2cmdline([arg])
+        if not text.startswith('"') and any(character in text for character in "&|<>^()%!,;="):
+            text = '"' + text + '"' # These characters have a special meaning in the Command Prompt
+        quoted.append(text)
+    return "python " + " ".join(quoted)
+
+def print_progress(percent, message):
+    """Show the progress when running from the command line"""
+    print("[{:3d}%] {}".format(percent, message), flush=True)
+
 def apply_pattern(pattern, number, original):
     return pattern.replace("{n}", str(number)).replace("{orig}", original)
 
@@ -423,7 +465,10 @@ def rename_nets(board, items, rename):
             continue
         if name not in newNets:
             newNets[name] = pcbnew.NETINFO_ITEM(board, rename(name))
-            board.Add(newNets[name])
+            # Add the net "in bulk". Otherwise the PCB Editor updates its panels after each net, which is very slow.
+            # board.Add does not pass on the mode, so do what it does: KiCad owns the net now, not Python
+            newNets[name].thisown = 0
+            board.AddNative(newNets[name], pcbnew.ADD_MODE_BULK_APPEND)
         item.SetNet(newNets[name])
 
 def rename_reference(board, footprint, rename):
@@ -575,19 +620,32 @@ class Panelizer():
         )
         parser.add_argument(
             "--verbose", action='store_true', help="Verbose logging")
-        return parser.parse_args(args)
+        parsed = parser.parse_args(args)
+        parsed.command = args # Keep the original args, so the report can show how to repeat them
+        return parsed
 
-    def startPanelizer(self, args, board=None, ordering=None, logger=None):
+    def startPanelizer(self, args, board=None, ordering=None, logger=None, progress=None):
         """The main method
 
         Args:
             args - the command line args [1:] - parsed with args_parse
             board - the KiCad BOARD when running in a plugin
+            ordering - the path of the file for the ordering instructions
+            logger - the logger to use
+            progress - optional function to call with progress updates: progress(percent, message)
+                       Always called with 100 when the panel is complete - but not if there is an error
 
         Returns:
             sysExit - the value for sys.exit (if called from __main__)
             report - a helpful text report
         """
+
+        if progress is None:
+            progress = lambda percent, message: None
+
+        # Filling the zones takes most of the time. It is one long call to KiCad, which can't report its progress.
+        # So, we fill the zones on a few PCBs at a time. Each fill has an overhead: more groups would be slower.
+        MAX_FILL_GROUPS = 5
 
         # v-scoring parameters
         V_SCORE_TEXT_SIZE = 2 # mm
@@ -675,6 +733,7 @@ class Panelizer():
                     return sysExit, report
 
                 # Load source board from file
+                progress(0, "Loading the PCB")
                 board = pcbnew.LoadBoard(sourceBoardFile)
                 # Output file name is format \Production\{inputFile}_panelized.kicad_pcb
                 panelOutputPath = os.path.split(sourceBoardFile)[0] # Get the file path head
@@ -706,6 +765,9 @@ class Panelizer():
             report += "Could not load board. Quitting.\n"
             sysExit = 2
             return sysExit, report    
+
+        # Get the command line now, before the file name of the board is changed to the panel
+        commandLine = get_command_line(args.command, board.GetFileName())
 
         # Check if about to overwrite a panel
         if os.path.isfile(panelOutputFile):
@@ -851,6 +913,7 @@ class Panelizer():
 
         # Fill the zones
         # This prevents badness with pads on "F.Cu, B.Cu and connected layers" and "Connected layers only"
+        progress(2, "Filling the zones on the original PCB")
         report += "Zones filled by Panelizer.\n"
         fillerTool = pcbnew.ZONE_FILLER(board)
         fillerTool.Fill(board.Zones())
@@ -981,6 +1044,8 @@ class Panelizer():
             else: # elif pos.x < boardLeftEdge: # If the item is to the left, move it outside the rail
                 item.Move(pcbnew.VECTOR2I(int(-VERTICAL_EDGE_RAIL_WIDTH * SCALE), 0))
 
+        progress(12, "Creating {} PCB{}".format(len(boardItems), "" if len(boardItems) == 1 else "s"))
+
         # Array of tracks
         minTrackWidth = INVALID_WIDTH
         minViaDrill = INVALID_WIDTH
@@ -988,13 +1053,14 @@ class Panelizer():
         newTracks = []
         for sourceTrack in tracks:  # iterate through each track to be copied
             boardItems[1].append(sourceTrack)
-            width = sourceTrack.GetWidth()
-            if width < minTrackWidth:
-                minTrackWidth = width
             if isinstance(sourceTrack, pcbnew.PCB_VIA):
                 drill = sourceTrack.GetDrill()
                 if drill < minViaDrill:
                     minViaDrill = drill
+            else: # Don't check the width of vias. KiCad 9 onwards raises an assert unless you specify the layer
+                width = sourceTrack.GetWidth()
+                if width < minTrackWidth:
+                    minTrackWidth = width
             for x in range(0, NUM_X):  # iterate through x direction
                 for y in range(0, NUM_Y):  # iterate through y direction
                     if (x != 0) or (y != 0):  # do not duplicate source object to location
@@ -1636,10 +1702,18 @@ class Panelizer():
         # The connectivity needs to include the new items. Without this, inner layer zones can flood over
         # through-hole pads on other nets (pads set to "F.Cu, B.Cu and connected layers")
         board.BuildConnectivity()
-        fillerTool = pcbnew.ZONE_FILLER(board)
-        fillerTool.Fill(board.Zones())
+        fillGroups = min(MAX_FILL_GROUPS, len(boardItems))
+        for group in range(fillGroups):
+            first = (group * len(boardItems) // fillGroups) + 1
+            last = (group + 1) * len(boardItems) // fillGroups
+            zones = [item for n in range(first, last + 1) for item in boardItems[n] if isinstance(item, pcbnew.ZONE)]
+            if len(zones) > 0:
+                progress(15 + (70 * (first - 1) // len(boardItems)), "Filling the zones on PCB{} of {}".format(
+                    " {}".format(first) if first == last else "s {} to {}".format(first, last), len(boardItems)))
+                fill_zones(board, zones)
 
         # Join the boards and rails together to form a one-piece panel
+        progress(85, "Joining the PCBs together")
         join_edge_cuts(board, strips, cutWidth)
         pieces = count_panel_pieces(board)
         if pieces == 1:
@@ -1663,6 +1737,7 @@ class Panelizer():
                     add_no_pour_area(board, [panelBounds[0], low, panelBounds[2], high], V_SCORE_TEXT)
 
         # Give the nets and components on each board unique names
+        progress(87, "Renaming the nets and components")
         netRenames = []
         for n, items in boardItems.items():
             netRenames.append(lambda name, n=n: apply_pattern(RENAME_NET, n, name))
@@ -1672,11 +1747,14 @@ class Panelizer():
                     rename_reference(board, item, lambda name, n=n: apply_pattern(RENAME_REF, n, name))
 
         # Save output
+        progress(90, "Saving the panel")
         board.SetFileName(panelOutputFile)
         board.Save(panelOutputFile)
 
         # Saving the board also saves the project. Add the renamed nets to the net classes
         rename_net_classes(board, os.path.splitext(panelOutputFile)[0] + ".kicad_pro", netRenames)
+
+        progress(100, "Panel complete")
 
         # Warn if panel is under 70x70mm
         if panelWidth / SCALE < 70 or panelHeight / SCALE < 70:
@@ -1795,20 +1873,26 @@ class Panelizer():
                 report += "Empty (undefined) PROD_IDs found: " + refs + "\n"
                 sysExit = 1
 
+        report += "\nTo repeat from the command line, type: " + commandLine + "\n"
+        report += "Ensure the PCB Editor is closed when running from the command line.\n"
+
         if sysExit < 0:
             sysExit = 0
 
         return sysExit, report
 
-    def startPanelizerCommand(self, command, board=None, ordering=None, logger=None):
+    def startPanelizerCommand(self, command, board=None, ordering=None, logger=None, progress=None):
 
         parser = self.args_parse(command)
 
-        sysExit, report = self.startPanelizer(parser, board, ordering, logger)
+        sysExit, report = self.startPanelizer(parser, board, ordering, logger, progress)
 
         return sysExit, report
 
 if __name__ == '__main__':
+
+    # Hide the wxWidgets debug messages: "Adding duplicate image handler for..."
+    wx.Log.SetLogLevel(wx.LOG_Message)
 
     panelizer = Panelizer()
 
@@ -1817,7 +1901,7 @@ if __name__ == '__main__':
     else:
         parser = panelizer.args_parse(sys.argv[1:]) #Parse the args
 
-    sysExit, report = panelizer.startPanelizer(parser)
+    sysExit, report = panelizer.startPanelizer(parser, progress=print_progress)
 
     print(report)
 

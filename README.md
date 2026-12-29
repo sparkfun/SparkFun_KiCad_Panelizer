@@ -49,7 +49,7 @@ We have deliberately kept the GUI options as simple as possible. (More options a
 * If you are designing a M.2 card - like our MicroMod Processor Boards and Function Boards - select the exposed edge option. The panelizer will create a panel with one or two rows of PCBs depending on the panel size. For two-row, the top row is automatically rotated by 180 degrees to expose the PCB 'bottom' edge.
 * From v1.1.0, you can use the V-Score page to set the layer for the v-score lines and text. Previously this was hard-coded to `User.Comments`. From v1.1.0, you can select an alternate layer (e.g. `User.1`) if `User.Comments` already has text on it. Select the same layer when running the [CAMmer](https://github.com/sparkfun/SparkFun_KiCad_CAMmer).
 
-Click **Panelize** to panelize the board.
+Click **Panelize** to panelize the board. A progress bar shows how far it has got. Most of the time is spent filling the zones.
 
 ![Run panelizer](./img/run_panelizer_2.png)
 
@@ -76,7 +76,7 @@ The plugin GUI itself is designed with [wxFormBuilder](https://github.com/wxForm
 
 `.github/workflows/build_asset_release.yml` generates the .zip file containing the plugin Python code (`./plugins`), icon (`./resources`) and the Plugin and Content Manager (PCM) `metadata.json`. The workflow automatically attaches the zip file to each release as an asset. Edit `./SparkFunKiCadPanelizer/resource/_version.py` first and update the version number. `build.py` is called by the workflow, copies `metadata_template.json` into `metadata.json` and then updates it with the correct version and download URL. The version number is also added to the .zip filename. The PCM should automatically download and install new versions of the panelizer for you.
 
-You can run the panelizer stand-alone if you want to. Open a **KiCad 7.0 Command Prompt**. On Windows, you will find this in `Start Menu / All Apps / KiCad 7.0`. cd to the `SparkFun_KiCad_Panelizer\SparkFunKiCadPanelizer\panelizer` directory. `python panelizer.py` will show the help for the arguments. When you run the panelizer plugin in KiCad, it will panelize whichever PCB is currently open and save the panel into a copy with the suffix **_panelized.kicad_pcb**. When running the panelizer stand-alone, you need to provide the path `-p` to the PCB to be panelized. But again the panel is saved as a separate copy.
+You can run the panelizer stand-alone if you want to. Open a **KiCad Command Prompt**. On Windows, you will find this in `Start Menu / All Apps / KiCad`. cd to the `SparkFun_KiCad_Panelizer\SparkFunKiCadPanelizer\panelizer` directory. `python panelizer.py` will show the help for the arguments. When you run the panelizer plugin in KiCad, it will panelize whichever PCB is currently open and save the panel into a copy with the suffix **_panelized.kicad_pcb**. When running the panelizer stand-alone, you need to provide the path `-p` to the PCB to be panelized. But again the panel is saved as a separate copy.
 
 - Your friends at SparkFun
 
